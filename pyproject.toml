@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toasty"
+version = "0.1.0"
+description = "A Wayland screen color-temperature app (f.lux alternative) for wlroots compositors"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pywayland>=0.4.17",
+    "PyGObject>=3.50",
+    "pycairo>=1.26",
+]
+
+[project.scripts]
+toasty = "toasty.app:main"
+
+[tool.setuptools]
+packages = [
+    "toasty",
+    "toasty._protocols",
+    "toasty._protocols.wayland",
+    "toasty._protocols.wlr_gamma_control_unstable_v1",
+]
