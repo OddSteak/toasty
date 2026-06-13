@@ -13,9 +13,16 @@ from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 from toasty import color  # noqa: E402
 from toasty.backend import GammaBackend, GammaUnavailable  # noqa: E402
+from toasty.tray import MenuItem, TrayIcon  # noqa: E402
 
 APP_ID = "dev.toasty.Toasty"
 DEFAULT_TEMP = 4000
+TRAY_ICON = "weather-clear-night"
+
+# Menu item ids exposed in the tray context menu.
+MENU_OPEN = 1
+MENU_ENABLED = 3
+MENU_QUIT = 5
 
 # (label, kelvin) — quick presets shown as a button row.
 PRESETS = [
@@ -45,6 +52,9 @@ class ToastyWindow(Adw.ApplicationWindow):
 
         self.set_default_size(420, -1)
         self.set_resizable(False)
+        # Closing the window hides it to the tray instead of quitting, so the
+        # gamma adjustment keeps running. Quit is offered from the tray menu.
+        self.connect("close-request", self._on_close_request)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -150,12 +160,22 @@ class ToastyWindow(Adw.ApplicationWindow):
     def _on_preset_clicked(self, _btn: Gtk.Button, kelvin: int) -> None:
         self.temp_scale.set_value(kelvin)  # triggers value-changed -> applies
 
+    def _on_close_request(self, _win) -> bool:
+        self.set_visible(False)
+        return True  # stop the default handler from destroying the window
+
     def _on_enable_toggled(self, switch: Gtk.Switch, _param) -> None:
         active = switch.get_active()
         self.backend.set_enabled(active)
         self.temp_scale.set_sensitive(active)
         self.bright_scale.set_sensitive(active)
         self._refresh_status()
+        self.app.on_enabled_changed(active)
+
+    def set_enabled(self, active: bool) -> None:
+        """Apply an enabled change that originated outside the switch."""
+        if self.enable_switch.get_active() != active:
+            self.enable_switch.set_active(active)  # drives _on_enable_toggled
 
     def _refresh_status(self) -> None:
         n = self.backend.output_count()
@@ -171,6 +191,8 @@ class ToastyApp(Adw.Application):
         self.backend = GammaBackend()
         self._wl_source = None
         self._fatal_error: str | None = None
+        self._tray: TrayIcon | None = None
+        self._window: ToastyWindow | None = None
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -187,20 +209,77 @@ class ToastyApp(Adw.Application):
             GLib.IOCondition.IN,
             self._on_wayland_event,
         )
+        # Keep the process alive even when the window is hidden to the tray,
+        # so the gamma adjustment persists. Released in _quit().
+        self.hold()
+        self._install_tray()
 
     def do_activate(self) -> None:
         if self._fatal_error is not None:
             self._show_error(self._fatal_error)
             return
-        win = self.props.active_window or ToastyWindow(self)
-        win.present()
+        self._present_window()
 
     def do_shutdown(self) -> None:
+        if self._tray is not None:
+            self._tray.unregister()
+            self._tray = None
         if self._wl_source is not None:
             GLib.source_remove(self._wl_source)
             self._wl_source = None
         self.backend.disconnect()
         Adw.Application.do_shutdown(self)
+
+    # -- tray --------------------------------------------------------------
+
+    def _install_tray(self) -> None:
+        enabled_item = MenuItem(
+            MENU_ENABLED,
+            "Enabled",
+            toggle=True,
+            on_click=self._on_tray_toggle_enabled,
+        )
+        enabled_item.checked = self.backend.enabled
+        self._tray = TrayIcon(
+            icon_name=TRAY_ICON,
+            title="Toasty",
+            tooltip="Screen color temperature",
+            on_activate=self._present_window,
+            menu_items=[
+                MenuItem(MENU_OPEN, "Open Toasty", on_click=self._present_window),
+                MenuItem(2, separator=True),
+                enabled_item,
+                MenuItem(4, separator=True),
+                MenuItem(MENU_QUIT, "Quit", on_click=self._quit),
+            ],
+        )
+        try:
+            self._tray.register()
+        except Exception:  # noqa: BLE001 — no tray host is not fatal
+            self._tray = None
+
+    def _present_window(self, *_args) -> None:
+        if self._window is None:
+            self._window = ToastyWindow(self)
+        self._window.set_visible(True)
+        self._window.present()
+
+    def _on_tray_toggle_enabled(self) -> None:
+        new_state = not self.backend.enabled
+        if self._window is not None:
+            self._window.set_enabled(new_state)  # routes through switch + status
+        else:
+            self.backend.set_enabled(new_state)
+        self.on_enabled_changed(new_state)
+
+    def on_enabled_changed(self, enabled: bool) -> None:
+        """Keep the tray checkmark in sync with the enabled state."""
+        if self._tray is not None:
+            self._tray.set_toggle(MENU_ENABLED, enabled)
+
+    def _quit(self) -> None:
+        self.release()
+        self.quit()
 
     def _on_wayland_event(self, _fd, _condition) -> bool:
         self.backend.dispatch()
